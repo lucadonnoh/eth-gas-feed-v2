@@ -165,7 +165,8 @@ async function getLatestBlockNumber() {
 async function cleanupOldBlocks(interval = '24 hours') {
   log('info', 'Starting cleanup of old blocks');
   const result = await queryWithRetry(
-    `DELETE FROM blocks WHERE created_at < NOW() - INTERVAL '${interval}'`
+    `DELETE FROM blocks
+     WHERE COALESCE(block_timestamp, created_at) < NOW() - INTERVAL '${interval}'`
   );
   const deletedCount = result.rowCount || 0;
   log('info', 'Cleanup completed', { deletedBlocks: deletedCount });
@@ -173,16 +174,18 @@ async function cleanupOldBlocks(interval = '24 hours') {
 }
 
 /**
- * Find gaps in block sequence
+ * Find gaps in the retained block sequence
+ * @param {string} interval - Retention window to inspect (default: 7 days)
  * @returns {Promise<Array>} Array of gap objects with after_block, before_block, missing_count
  */
-async function findGaps() {
+async function findGaps(interval = '7 days') {
   const result = await queryWithRetry(`
     WITH block_sequence AS (
       SELECT
         block_number,
         block_number - LAG(block_number) OVER (ORDER BY block_number) as gap_size
       FROM blocks
+      WHERE block_timestamp >= NOW() - INTERVAL '${interval}'
       ORDER BY block_number
     )
     SELECT
