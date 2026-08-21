@@ -4,6 +4,7 @@
  */
 
 const { ethers } = require('ethers');
+const { createJsonRpcWebSocket } = require('./lib/json-rpc-websocket');
 const {
   log,
   testConnection,
@@ -16,10 +17,31 @@ const {
 
 // Track last successful block insert for heartbeat monitoring
 let lastBlockTimestamp = Date.now();
-let isReconnecting = false;
 let provider = null;
+let rpcProvider = null;
+let reconnectTimer = null;
+let isConnecting = false;
+let isShuttingDown = false;
 let lastProcessedBlockNumber = null;
 let isCheckingGaps = false;
+
+function getEndpointHost(url) {
+  try {
+    return new URL(url).host;
+  } catch {
+    return 'invalid-url';
+  }
+}
+
+function getHttpRpcUrl(wsUrl) {
+  if (process.env.HTTPS_ETH_RPC_URL) {
+    return process.env.HTTPS_ETH_RPC_URL;
+  }
+
+  const url = new URL(wsUrl);
+  url.protocol = url.protocol === 'wss:' ? 'https:' : 'http:';
+  return url.toString();
+}
 
 /**
  * Backfill missing blocks from RPC
@@ -34,7 +56,7 @@ async function backfillMissingBlocks(fromBlock, toBlock) {
   }
 
   // Batch fetch blocks in chunks to avoid overwhelming RPC
-  const chunkSize = 100;
+  const chunkSize = 50;
   for (let i = 0; i < blockNumbers.length; i += chunkSize) {
     const chunk = blockNumbers.slice(i, i + chunkSize);
     log('info', 'Fetching block chunk', {
@@ -44,7 +66,7 @@ async function backfillMissingBlocks(fromBlock, toBlock) {
     });
 
     const blocks = await Promise.all(
-      chunk.map(num => provider.getBlock(num).catch(err => {
+      chunk.map(num => rpcProvider.getBlock(num).catch(err => {
         log('warn', 'Failed to fetch block', { blockNumber: num, error: err.message });
         return null;
       }))
@@ -132,19 +154,33 @@ function startPeriodicGapCheck() {
   log('info', 'Periodic gap check scheduled (every 10 minutes)');
 }
 
-/**
- * Setup WebSocket connection with error handling
- */
-async function setupWebSocketConnection() {
-  if (isReconnecting) {
-    log('warn', 'Reconnection already in progress, skipping');
-    return null;
+function scheduleWebSocketReconnect() {
+  if (reconnectTimer || isShuttingDown) {
+    return;
   }
 
-  const wsUrl = process.env.ETH_WS_RPC_URL || 'wss://ethereum-rpc.publicnode.com';
-  log('info', 'Connecting to WebSocket', { url: wsUrl });
+  log('info', 'Scheduling WebSocket reconnection in 5 seconds');
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    void connectWebSocket();
+  }, 5000);
+}
 
-  const newProvider = new ethers.WebSocketProvider(wsUrl);
+/**
+ * Setup a WebSocket used only for new-block subscriptions.
+ */
+function setupWebSocketConnection() {
+  const wsUrl = process.env.ETH_WS_RPC_URL || 'wss://ethereum-rpc.publicnode.com';
+  log('info', 'Connecting to WebSocket', { host: getEndpointHost(wsUrl) });
+
+  const newProvider = new ethers.WebSocketProvider(() => createJsonRpcWebSocket(
+    wsUrl,
+    (message) => {
+      log('warn', 'Received non-JSON WebSocket message; reconnecting', {
+        preview: message.replace(/\s+/g, ' ').slice(0, 160),
+      });
+    }
+  ));
 
   // WebSocket error handlers
   newProvider.websocket.on('error', (error) => {
@@ -152,16 +188,16 @@ async function setupWebSocketConnection() {
   });
 
   newProvider.websocket.on('close', (code, reason) => {
-    log('warn', 'WebSocket closed', { code, reason: reason?.toString() || 'unknown' });
-    if (!isReconnecting) {
-      log('info', 'Scheduling reconnection in 5 seconds');
-      isReconnecting = true;
-      setTimeout(async () => {
-        isReconnecting = false;
-        log('info', 'Attempting to reconnect');
-        await main();
-      }, 5000);
+    if (provider !== newProvider || isShuttingDown) {
+      return;
     }
+
+    provider = null;
+    log('warn', 'WebSocket closed', { code, reason: reason?.toString() || 'unknown' });
+    newProvider.destroy().catch((error) => {
+      log('warn', 'Failed to dispose closed WebSocket provider', { error: error.message });
+    });
+    scheduleWebSocketReconnect();
   });
 
   newProvider.websocket.on('open', () => {
@@ -169,6 +205,72 @@ async function setupWebSocketConnection() {
   });
 
   return newProvider;
+}
+
+async function processBlock(blockNumber) {
+  try {
+    log('info', 'New block received', { blockNumber });
+
+    // Check for immediate gap: if we skipped blocks, backfill them
+    if (lastProcessedBlockNumber !== null && blockNumber > lastProcessedBlockNumber + 1) {
+      const missedCount = blockNumber - lastProcessedBlockNumber - 1;
+      log('warn', 'Detected skipped blocks', {
+        expected: lastProcessedBlockNumber + 1,
+        received: blockNumber,
+        missedCount
+      });
+      // Backfill the missed blocks in the background
+      backfillMissingBlocks(lastProcessedBlockNumber + 1, blockNumber - 1).catch(err => {
+        log('error', 'Failed to backfill skipped blocks', { error: err.message });
+      });
+    }
+
+    const block = await rpcProvider.getBlock(blockNumber);
+    if (block) {
+      await insertBlock(block);
+      lastBlockTimestamp = Date.now();
+      lastProcessedBlockNumber = Math.max(lastProcessedBlockNumber ?? 0, blockNumber);
+    }
+  } catch (err) {
+    log('error', 'Error processing block', { blockNumber, error: err.message });
+  }
+}
+
+async function connectWebSocket() {
+  if (isConnecting || provider || isShuttingDown) {
+    return;
+  }
+
+  isConnecting = true;
+  let newProvider = null;
+
+  try {
+    newProvider = setupWebSocketConnection();
+    provider = newProvider;
+    await newProvider.on('block', processBlock);
+
+    // Catch up over HTTP after subscribing so blocks cannot be missed while reconnecting.
+    const currentBlock = await rpcProvider.getBlockNumber();
+    if (lastProcessedBlockNumber !== null && currentBlock > lastProcessedBlockNumber) {
+      await backfillMissingBlocks(lastProcessedBlockNumber + 1, currentBlock);
+      lastProcessedBlockNumber = currentBlock;
+      lastBlockTimestamp = Date.now();
+    }
+
+    log('info', 'WebSocket subscription initialized');
+  } catch (err) {
+    log('error', 'Failed to initialize WebSocket subscription', { error: err.message });
+
+    if (provider === newProvider) {
+      provider = null;
+    }
+    if (newProvider) {
+      await newProvider.destroy().catch(() => {});
+    }
+    scheduleWebSocketReconnect();
+  } finally {
+    isConnecting = false;
+  }
 }
 
 /**
@@ -184,8 +286,17 @@ function startHeartbeatMonitor() {
         minutesSinceLastBlock,
         lastBlockTimestamp: new Date(lastBlockTimestamp).toISOString()
       });
-      log('warn', 'Forcing process restart due to heartbeat failure');
-      process.exit(1); // Railway will restart us
+      log('warn', 'Resetting WebSocket due to heartbeat failure');
+
+      const staleProvider = provider;
+      provider = null;
+      lastBlockTimestamp = Date.now();
+      if (staleProvider) {
+        staleProvider.destroy().catch((error) => {
+          log('warn', 'Failed to dispose stale WebSocket provider', { error: error.message });
+        });
+      }
+      scheduleWebSocketReconnect();
     }
   }, 60000); // Check every minute
 }
@@ -204,12 +315,12 @@ async function main() {
   }
   log('info', 'Database connected');
 
-  // Setup WebSocket provider with error handling
-  provider = await setupWebSocketConnection();
-  if (!provider) {
-    log('error', 'Failed to setup WebSocket connection');
-    return;
-  }
+  // Use HTTP for request/response RPC traffic so backfills cannot overwhelm
+  // the WebSocket that carries new-block subscriptions.
+  const wsUrl = process.env.ETH_WS_RPC_URL || 'wss://ethereum-rpc.publicnode.com';
+  const httpUrl = getHttpRpcUrl(wsUrl);
+  log('info', 'Connecting to HTTP RPC', { host: getEndpointHost(httpUrl) });
+  rpcProvider = new ethers.JsonRpcProvider(httpUrl);
 
   // Get latest block in database
   const lastDbBlock = await getLatestBlockNumber();
@@ -220,11 +331,12 @@ async function main() {
   }
 
   // Get current chain block
-  const currentBlock = await provider.getBlockNumber();
+  const currentBlock = await rpcProvider.getBlockNumber();
   log('info', 'Current chain block', { blockNumber: currentBlock });
 
-  // Check for and backfill any gaps in the database
-  await detectAndBackfillGaps();
+  // Apply retention before looking for internal gaps. Retention removes a
+  // contiguous time prefix and must not be interpreted as missing history.
+  await cleanupOldBlocks('7 days');
 
   // Backfill recent blocks (limit to last 110 blocks)
   if (lastDbBlock) {
@@ -238,38 +350,16 @@ async function main() {
     await backfillMissingBlocks(startBlock, currentBlock);
   }
 
+  // Recent catch-up turns any longer trailing outage into an internal gap,
+  // which can now be detected and repaired inside the retention window.
+  await detectAndBackfillGaps();
+
   // Initialize lastProcessedBlockNumber to current block after backfill
   lastProcessedBlockNumber = currentBlock;
+  lastBlockTimestamp = Date.now();
 
-  // Listen for new blocks
-  provider.on('block', async (blockNumber) => {
-    try {
-      log('info', 'New block received', { blockNumber });
-
-      // Check for immediate gap: if we skipped blocks, backfill them
-      if (lastProcessedBlockNumber !== null && blockNumber > lastProcessedBlockNumber + 1) {
-        const missedCount = blockNumber - lastProcessedBlockNumber - 1;
-        log('warn', 'Detected skipped blocks', {
-          expected: lastProcessedBlockNumber + 1,
-          received: blockNumber,
-          missedCount
-        });
-        // Backfill the missed blocks in the background
-        backfillMissingBlocks(lastProcessedBlockNumber + 1, blockNumber - 1).catch(err => {
-          log('error', 'Failed to backfill skipped blocks', { error: err.message });
-        });
-      }
-
-      const block = await provider.getBlock(blockNumber);
-      if (block) {
-        await insertBlock(block);
-        lastBlockTimestamp = Date.now(); // Update heartbeat
-        lastProcessedBlockNumber = blockNumber; // Track for gap detection
-      }
-    } catch (err) {
-      log('error', 'Error processing block', { blockNumber, error: err.message });
-    }
-  });
+  // Listen for new blocks and reconnect in-process on transport failures.
+  await connectWebSocket();
 
   // Start heartbeat monitor
   startHeartbeatMonitor();
@@ -278,15 +368,29 @@ async function main() {
   // Start periodic gap detection (every 10 minutes)
   startPeriodicGapCheck();
 
-  // Cleanup old blocks on startup and then every hour
-  await cleanupOldBlocks('7 days');
-  setInterval(() => cleanupOldBlocks('7 days'), 60 * 60 * 1000);
+  // Cleanup old blocks every hour. Startup cleanup already ran before gap detection.
+  setInterval(() => {
+    cleanupOldBlocks('7 days').catch((error) => {
+      log('error', 'Cleanup failed', { error: error.message });
+    });
+  }, 60 * 60 * 1000);
 
   // Handle graceful shutdown
   const shutdown = async (signal) => {
     log('info', `Received ${signal}, shutting down gracefully`);
-    if (provider) {
-      provider.destroy();
+    isShuttingDown = true;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+
+    const activeProvider = provider;
+    provider = null;
+    if (activeProvider) {
+      await activeProvider.destroy();
+    }
+    if (rpcProvider) {
+      rpcProvider.destroy();
     }
     await closePool();
     process.exit(0);
